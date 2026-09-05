@@ -3,6 +3,11 @@
 本插件版本号跟随监视器本体（[dsh-task-watcher](https://github.com/YeqingTang/dsh-task-watcher)）；
 仅浏览器半端或 host 半端的改动独立前进（patch）。
 
+## [0.5.5] - 2026-09-05
+
+### Fixed
+- **DSH 0.1.2 全面兼容**：/api 新增签名 Cookie 认证（监视器从本机凭据库自铸）；RPC 端点迁移（session.list→session/list、session.history→session/page）；子任务识别改用 projections.values.subagent；事件流 events.mux→remote.mux（$events 探测循环 + 3s 快照对账，审批/提问通知实时恢复）。
+- 内含监视器本体 v0.5.4（assets 同步）。
 ## [0.5.4] - 2026-08-20
 
 ### Fixed
