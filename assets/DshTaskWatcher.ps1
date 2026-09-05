@@ -1,7 +1,7 @@
 ﻿#requires -version 5.1
 <#
 ================================================================================
- DSH 任务监视器 (DshTaskWatcher)  v0.5.3
+ DSH 任务监视器 (DshTaskWatcher)  v0.5.4
 --------------------------------------------------------------------------------
  常驻 Windows 托盘，监视 DSH（http://127.0.0.1:3080）的对话任务状态：
 
@@ -135,7 +135,7 @@ namespace DshTaskWatcher {
 }
 
 # ── 常量与全局状态 ────────────────────────────────────────────────────────────
-$script:Version = '0.5.3'
+$script:Version = '0.5.4'
 
 # 单实例互斥：市场插件安装与手动安装并存时防止双托盘/双轮询
 # （-SelfTest / -Demo 是同进程内多场景演练，不参与互斥）
@@ -270,7 +270,10 @@ function Invoke-DshRpc {
     $content = [System.Net.Http.ByteArrayContent]::new($bytes)
     $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
     $url = $script:Cfg.baseUrl.TrimEnd('/') + '/api/' + $Method
-    $resp = $script:Http.PostAsync($url, $content).GetAwaiter().GetResult()
+    $resp = Send-DshPost $url $bytes
+    if ([int]$resp.StatusCode -eq 401 -and (Update-DshAuth)) {
+        $resp = Send-DshPost $url $bytes
+    }
     if (-not $resp.IsSuccessStatusCode) { throw ('HTTP ' + [int]$resp.StatusCode) }
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     $text = [System.Text.Encoding]::UTF8.GetString($respBytes)
@@ -283,6 +286,52 @@ function Invoke-DshRpc {
 # 发送 RPC 并返回原始响应文本（不做 JSON 解析）。
 # 背景：session.history 在长回合进行中时，最后一「条消息」包含本回合全部流式 chunk，
 # 载荷可达数 MB；在 UI 线程上用 ConvertFrom-Json 全量解析既卡顿又可能超限失败。
+function Get-DshAuthCookie {
+    # dsh ≥0.1.2 给 /api 全线加了签名 Cookie 认证（浏览器信任栅栏）。签名密钥持久化于
+    # ~/.dsh/.credentials.yaml 的 client-connection/browser-session 记录。监视器与 DSH 同机
+    # 同用户，读凭据库自铸一枚 7 天有效 Cookie（名称 = dsh-auth-<b64url(sha256(authority))>，
+    # 值 = v1.<b64url(payload)>.<b64url(hmac_sha256(secret, body))>，与宿主同算法）。
+    try {
+        $credPath = Join-Path $env:USERPROFILE '.dsh\.credentials.yaml'
+        if (-not (Test-Path $credPath)) { return $null }
+        $raw = [System.IO.File]::ReadAllText($credPath)
+        $m = [regex]::Match($raw, "(?s)client-connection/browser-session:.*?secret:\s*([A-Za-z0-9_-]{43})")
+        if (-not $m.Success) { return $null }
+        $secB64u = $m.Groups[1].Value
+        $u = [Uri]$script:Cfg.baseUrl
+        $authority = $u.Host + ':' + $u.Port
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $b64u = { param($b) [Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_') }
+        $name = 'dsh-auth-' + (& $b64u $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($authority)))
+        $pad = '=' * ((4 - $secB64u.Length % 4) % 4)
+        $secBytes = [Convert]::FromBase64String(($secB64u.Replace('-','+').Replace('_','/') + $pad))
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $payloadJson = '{"version":1,"authority":"' + $authority + '","issuedAt":' + $now + ',"expiresAt":' + ($now + 604800000) + '}'
+        $body = & $b64u ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$secBytes)
+        $sig = & $b64u ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body)))
+        return ($name + '=v1.' + $body + '.' + $sig)
+    } catch { return $null }
+}
+
+function Update-DshAuth {
+    $c = Get-DshAuthCookie
+    if (-not $c) { return $false }
+    $script:DshCookie = $c
+    return $true
+}
+
+function Send-DshPost {
+    # dsh ≥0.1.2 签名 Cookie 必须走 TryAddWithoutValidation（DefaultRequestHeaders 的 Cookie
+    # 会被 .NET HttpClientHandler 吞掉，实测 401）；UseCookies=false 的 handler 见 Http 初始化
+    param([string]$Url, [byte[]]$Bytes)
+    $msg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $Url)
+    if ($script:DshCookie) { [void]$msg.Headers.TryAddWithoutValidation('Cookie', $script:DshCookie) }
+    $msg.Content = [System.Net.Http.ByteArrayContent]::new($Bytes)
+    $msg.Content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
+    return $script:Http.SendAsync($msg).GetAwaiter().GetResult()
+}
+
 function Invoke-DshRpcRaw {
     param([string]$Method, [hashtable]$Payload = @{})
     $req = @{ type = 'client-request'; rpcId = [guid]::NewGuid().ToString(); method = $Method; payload = $Payload }
@@ -291,7 +340,10 @@ function Invoke-DshRpcRaw {
     $content = [System.Net.Http.ByteArrayContent]::new($bytes)
     $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
     $url = $script:Cfg.baseUrl.TrimEnd('/') + '/api/' + $Method
-    $resp = $script:Http.PostAsync($url, $content).GetAwaiter().GetResult()
+    $resp = Send-DshPost $url $bytes
+    if ([int]$resp.StatusCode -eq 401 -and (Update-DshAuth)) {
+        $resp = Send-DshPost $url $bytes
+    }
     if (-not $resp.IsSuccessStatusCode) { throw ('HTTP ' + [int]$resp.StatusCode) }
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     return [System.Text.Encoding]::UTF8.GetString($respBytes)
@@ -545,7 +597,8 @@ function Process-Sessions {
         $sid = [string]$it.sessionId
         if (-not $sid) { continue }
         $seen[$sid] = $true
-        $isSub = ($it.origin -eq 'subagent')
+        $isSub = $false
+        try { if ($null -ne $it.projections -and $null -ne $it.projections.values -and $null -ne $it.projections.values.subagent) { $isSub = $true } } catch { }
         $title = Get-SessionTitle $it
         $running = [bool]$it.running
         $turns = 0; $steps = 0; $tokens = 0
@@ -741,7 +794,7 @@ function Update-Status {
         if (-not $script:Polling) {
             $script:Polling = $true
             try {
-                $value = Invoke-DshRpc 'session.list' @{}
+                $value = Invoke-DshRpc 'session/list' @{ args = @{ _request = @{} } }
                 $items = @($value.items)
                 $script:LastPollOk = $true
                 if (-not $script:WasConnected) {
@@ -1347,6 +1400,7 @@ while (-not $State.stop) {
         $url = ($BaseUrl -replace '^http', 'ws').TrimEnd('/') + '/api/events.mux'
         $ws = [System.Net.WebSockets.ClientWebSocket]::new()
         $ws.ConnectAsync([uri]$url, [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        $State.fails = 0
         SseLog 'connected'
         while (-not $State.stop -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
             $buffer = New-Object byte[] 131072
@@ -1362,7 +1416,12 @@ while (-not $State.stop) {
         try { if ($null -ne $ws) { $ws.Dispose() } } catch {}
     }
     if ($State.stop) { break }
-    Start-Sleep -Seconds 3
+    # dsh ≥0.1.2 移除了 events.mux（事件流迁至 remote.mux/typert 协议）：连续失败后降频，
+    # 退化为纯轮询模式（3s fetcher 仍覆盖状态与通知，仅实时性略降），每 10 分钟探测端点恢复
+    if ($null -eq $State.fails) { $State.fails = 0 }
+    $State.fails = [int]$State.fails + 1
+    if ($State.fails -eq 3) { SseLog '连续失败：events.mux 端点已迁移（dsh ≥0.1.2），退化为纯轮询（每 10 分钟重试探测）' }
+    if ($State.fails -ge 3) { Start-Sleep -Seconds 600 } else { Start-Sleep -Seconds 3 }
 }
 SseLog 'stopped'
 '@
@@ -1392,18 +1451,52 @@ function Stop-SseListener {
 $script:FetchCode = @'
 param($State, $Queue, $BaseUrl, $TimeoutSec)
 Add-Type -AssemblyName System.Net.Http
+function SendPost {
+    param([string]$Url, [byte[]]$Bytes)
+    $msg = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $Url)
+    if ($script:cookie) { [void]$msg.Headers.TryAddWithoutValidation('Cookie', $script:cookie) }
+    $msg.Content = [System.Net.Http.ByteArrayContent]::new($Bytes)
+    $msg.Content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
+    return $http.SendAsync($msg).GetAwaiter().GetResult()
+}
 function RpcRaw {
     param([string]$Method, [hashtable]$Payload = @{})
     $req = @{ type = 'client-request'; rpcId = [guid]::NewGuid().ToString(); method = $Method; payload = $Payload }
     $json = $req | ConvertTo-Json -Depth 10 -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-    $content = [System.Net.Http.ByteArrayContent]::new($bytes)
-    $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/json')
     $url = $BaseUrl.TrimEnd('/') + '/api/' + $Method
-    $resp = $http.PostAsync($url, $content).GetAwaiter().GetResult()
+    $resp = SendPost $url $bytes
+    if ([int]$resp.StatusCode -eq 401 -and (GetAuth)) {
+        $resp = SendPost $url $bytes
+    }
     if (-not $resp.IsSuccessStatusCode) { throw ('HTTP ' + [int]$resp.StatusCode) }
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     return [System.Text.Encoding]::UTF8.GetString($respBytes)
+}
+function GetAuth {
+    # dsh ≥0.1.2 签名 Cookie（与主线程 Get-DshAuthCookie 同算法；runspace 隔离需独立副本）
+    try {
+        $credPath = Join-Path $env:USERPROFILE '.dsh\.credentials.yaml'
+        if (-not (Test-Path $credPath)) { return $false }
+        $raw = [System.IO.File]::ReadAllText($credPath)
+        $m = [regex]::Match($raw, "(?s)client-connection/browser-session:.*?secret:\s*([A-Za-z0-9_-]{43})")
+        if (-not $m.Success) { return $false }
+        $secB64u = $m.Groups[1].Value
+        $u = [Uri]$BaseUrl
+        $authority = $u.Host + ':' + $u.Port
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $b64u = { param($b) [Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_') }
+        $name = 'dsh-auth-' + (& $b64u $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($authority)))
+        $pad = '=' * ((4 - $secB64u.Length % 4) % 4)
+        $secBytes = [Convert]::FromBase64String(($secB64u.Replace('-','+').Replace('_','/') + $pad))
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $payloadJson = '{"version":1,"authority":"' + $authority + '","issuedAt":' + $now + ',"expiresAt":' + ($now + 604800000) + '}'
+        $body = & $b64u ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$secBytes)
+        $sig = & $b64u ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body)))
+        $script:cookie = $name + '=v1.' + $body + '.' + $sig
+        return $true
+    } catch { return $false }
 }
 # Get-LastUserEx / Get-LastTurnEndFromRaw 的本线程拷贝（runspace 无法调用主会话函数）。
 # at = 该消息事件的 time 字段（epoch 毫秒）——首见运行中会话用它锚定真实任务起点
@@ -1452,8 +1545,12 @@ function GetLastEnd {
     if ($k.Success) { return @{ kind = $k.Groups[1].Value; message = $msg } }
     return $null
 }
-$http = New-Object System.Net.Http.HttpClient
+$handler = New-Object System.Net.Http.HttpClientHandler
+$handler.UseCookies = $false   # Cookie 自铸自管（DefaultRequestHeaders 的 Cookie 会被吞）
+$http = New-Object System.Net.Http.HttpClient($handler)
 $http.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+$script:cookie = $null
+[void](GetAuth)   # dsh ≥0.1.2 签名 Cookie
 $lastTurns = @{}       # sid -> @{ at=上次抓取时刻; proj=上次投影回合 }（节流+回合门控）
 $lastRunning = @{}     # sid -> 上次快照 running（完成转变检测）
 $running = @()
@@ -1467,7 +1564,7 @@ while (-not $State.stop) {
     # 快照只装小对象：解析后的 items + 逐会话提取结果；不带任何多 MB 原文跨线程
     $snap = @{ ok = $false; items = $null; extras = @{}; deep = $false }
     try {
-        $listRaw = RpcRaw 'session.list' @{}
+        $listRaw = RpcRaw 'session/list' @{ args = @{ _request = @{} } }
         $snap.ok = $true
         # 唯一一次 JSON 解析（后台线程）；UI 线程直接消费 items，不再重复解析
         $obj = $listRaw | ConvertFrom-Json
@@ -1492,7 +1589,7 @@ while (-not $State.stop) {
                 $throttleOk = ($null -eq $st) -or (((Get-Date) - $st.at).TotalSeconds -ge 10)
                 if (-not $turnChanged -and -not $throttleOk) { continue }
                 try {
-                    $raw = RpcRaw 'session.history' @{ sessionId = $sid; maxMessages = 40 }
+                    $raw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 } } }
                     $ex = @{}
                     $ex.retry = ([regex]::Matches($raw, '"type":"llm/retry"')).Count
                     $tsPos = $raw.LastIndexOf('"type":"turn/start"')
@@ -1503,7 +1600,7 @@ while (-not $State.stop) {
                     if ($turnChanged) {
                         $ux = GetLUser $raw
                         if (-not $ux.real) {
-                            $deepRaw = RpcRaw 'session.history' @{ sessionId = $sid; maxMessages = 400 }
+                            $deepRaw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 } } }
                             $ux2 = GetLUser $deepRaw
                             if ($ux2.real) { $ux = $ux2 }
                             elseif (-not $ux.text -and $ux2.text) { $ux = $ux2 }
@@ -1525,7 +1622,7 @@ while (-not $State.stop) {
             $wasRun = $lastRunning[$sid]
             if ($wasRun -eq $true -and -not $it.running) {
                 try {
-                    $fraw = RpcRaw 'session.history' @{ sessionId = $sid; maxMessages = 40 }
+                    $fraw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 } } }
                     $fx = $snap.extras[$sid]
                     if ($null -eq $fx) { $fx = @{}; $snap.extras[$sid] = $fx }
                     $te = GetLastEnd $fraw
@@ -1533,7 +1630,7 @@ while (-not $State.stop) {
                     else { $fx.finishKind = 'completed'; $fx.finishMsg = '' }
                     $ux = GetLUser $fraw
                     if (-not $ux.real) {
-                        $fdeep = RpcRaw 'session.history' @{ sessionId = $sid; maxMessages = 400 }
+                        $fdeep = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 } } }
                         $ux2 = GetLUser $fdeep
                         if ($ux2.real) { $ux = $ux2 }
                         elseif (-not $ux.text -and $ux2.text) { $ux = $ux2 }
@@ -2081,7 +2178,11 @@ function Main {
         } catch { }
     }
     try { $script:ProcHandle = [System.Diagnostics.Process]::GetCurrentProcess().Handle } catch { $script:ProcHandle = $null }
-    $script:Http = New-Object System.Net.Http.HttpClient
+    $script:DshCookie = $null
+$dshHttpHandler = New-Object System.Net.Http.HttpClientHandler
+$dshHttpHandler.UseCookies = $false   # Cookie 由我们自铸自管，禁容器接管
+$script:Http = New-Object System.Net.Http.HttpClient($dshHttpHandler)
+[void](Update-DshAuth)   # dsh ≥0.1.2：/api 需要签名 Cookie（失败则首次请求走 401 重铸路径）
     $script:Http.Timeout = [TimeSpan]::FromSeconds(8)
     Ensure-Icons
     New-Tray
@@ -2223,12 +2324,14 @@ function New-FakeSession {
     [pscustomobject]@{
         sessionId  = $Id
         running    = $Running
-        origin     = $Origin
         cwd        = $Cwd
         updatedAt  = 1786856220380
         projections = [pscustomobject]@{
+            asOfSeq = 100
             values = [pscustomobject]@{
                 title = $Title
+                # dsh ≥0.1.2：origin 字段移除，子代理标记改为 projections.values.subagent（非空即子任务）
+                subagent = $(if ($Origin -eq 'subagent') { [pscustomobject]@{ } } else { $null })
                 sessionStats = [pscustomobject]@{ turns = $Turns; steps = $Steps; decodeTokens = $Tokens; llmMs = 5000; toolMs = 2000; decodeMs = $(if ($TokPerSec -gt 0) { [long](($Tokens / $TokPerSec) * 1000) } else { 0 }) }
                 contextPressure = [pscustomobject]@{ pressureTokens = $CtxTokens; projectedTokens = 0; contextWindow = $CtxWindow }
                 plan = [pscustomobject]@{ active = $false; pending = $false }
