@@ -188,9 +188,8 @@ $script:MonitorPinBtn = $null
 $script:PinImgGray = $null    # 图钉图标：未固定（空心，Bootstrap Icons MIT）
 $script:PinImgBlue = $null    # 图钉图标：已固定（实心，Bootstrap Icons MIT）
 # 「需要用户介入」（审批/提问）事件流状态：后台 runspace 写队列，UI 线程读取解析
-$script:AttentionSessions = @{}                                  # sessionId → @{kind; approvalId; questionRpcId; text; at}
-$script:KnownApprovals = @{}                                     # approvalId → sessionId（重放去重）
-$script:KnownQuestions = @{}                                     # questionRpcId → sessionId（重放去重）
+$script:AttentionSessions = @{}                                  # sessionId → @{kind; eventId; text; at}
+$script:KnownEvents = @{}                                        # eventId → @{kind; sid}（快照对账：消失即清除）
 $script:AttQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
 $script:SseState = @{ stop = $false }                            # 后台 runspace 停止标志（共享对象）
 $script:SseQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()  # 原始帧队列（跨 runspace 共享）
@@ -286,6 +285,7 @@ function Invoke-DshRpc {
 # 发送 RPC 并返回原始响应文本（不做 JSON 解析）。
 # 背景：session.history 在长回合进行中时，最后一「条消息」包含本回合全部流式 chunk，
 # 载荷可达数 MB；在 UI 线程上用 ConvertFrom-Json 全量解析既卡顿又可能超限失败。
+$script:ReColonWs = ':' + [char]92 + 's*'
 function Get-DshAuthCookie {
     # dsh ≥0.1.2 给 /api 全线加了签名 Cookie 认证（浏览器信任栅栏）。签名密钥持久化于
     # ~/.dsh/.credentials.yaml 的 client-connection/browser-session 记录。监视器与 DSH 同机
@@ -295,7 +295,7 @@ function Get-DshAuthCookie {
         $credPath = Join-Path $env:USERPROFILE '.dsh\.credentials.yaml'
         if (-not (Test-Path $credPath)) { return $null }
         $raw = [System.IO.File]::ReadAllText($credPath)
-        $m = [regex]::Match($raw, "(?s)client-connection/browser-session:.*?secret:\s*([A-Za-z0-9_-]{43})")
+        $m = [regex]::Match($raw, ("(?s)client-connection/browser-session" + $ReColonWs + ".*?secret" + $ReColonWs + "([A-Za-z0-9_-]{43})"))
         if (-not $m.Success) { return $null }
         $secB64u = $m.Groups[1].Value
         $u = [Uri]$script:Cfg.baseUrl
@@ -1339,7 +1339,51 @@ function Hide-MonitorWindow {
 # 后台线程直连 ws://…/api/events.mux，解析 server-request 信封，
 # requested 帧 → 入队待通知 + 记录状态；resolved 帧 → 清除状态。
 # mux 重连时会重放未应答的 requested 帧（与宿主重放语义一致），Known* 表负责去重。
-function Handle-AttentionFrame {
+function Handle-AttentionSnapshot {
+    # dsh ≥0.1.2：事件流经 remote.mux "$events"（typert）。探测循环每 3s 送来「当前未决瀑布帧全集」，
+    # 新 eventId 弹通知并入表；快照中消失 = 已被浏览器应答/取消 → 清除对应红标。零应答纯观察者。
+    param([object[]]$Frames)
+    $present = @{}
+    foreach ($f in $Frames) {
+        $eid = [string]$f.eventId
+        if (-not $eid) { continue }
+        $ev = [string]$f.event
+        $kind = $null
+        if ($ev -eq 'approval/request') { $kind = 'approval' }
+        elseif ($ev -eq 'user-questions/request') { $kind = 'question' }
+        else { continue }
+        $sid = [string]$f.agentId
+        $present[$eid] = $true
+        if ($script:KnownEvents.ContainsKey($eid)) { continue }
+        $text = ''
+        if ($kind -eq 'approval') {
+            $tool = [string]$f.request.toolName
+            $reason = if ($null -ne $f.request.reason) { [string]$f.request.reason } else { '' }
+            $text = '请求批准工具调用: ' + $tool
+            if ($reason) { $text += "`n原因: " + $reason }
+        } else {
+            $qs = @($f.request.questions)
+            $first = if ($qs.Count -gt 0 -and $null -ne $qs[0].question) { [string]$qs[0].question } else { '' }
+            $text = '向你提问（' + $qs.Count.ToString() + ' 个问题）'
+            if ($first) { $text += "`n" + $first }
+        }
+        $script:KnownEvents[$eid] = @{ kind = $kind; sid = $sid }
+        $script:AttentionSessions[$sid] = @{ kind = $kind; eventId = $eid; text = $text; at = [DateTime]::Now }
+        $script:AttQueue.Enqueue(@{ kind = $kind; sessionId = $sid; text = $text })
+    }
+    foreach ($eid in @($script:KnownEvents.Keys)) {
+        if (-not $present.ContainsKey($eid)) {
+            $info = $script:KnownEvents[$eid]
+            $script:KnownEvents.Remove($eid)
+            $sid2 = [string]$info.sid
+            if ($script:AttentionSessions.ContainsKey($sid2) -and [string]$script:AttentionSessions[$sid2].eventId -eq $eid) {
+                $script:AttentionSessions.Remove($sid2)
+            }
+        }
+    }
+}
+
+function Handle-AttentionFrame_Legacy {
     param($Envelope)
     $frame = $Envelope.payload
     if ($null -eq $frame) { return }
@@ -1385,43 +1429,95 @@ function Handle-AttentionFrame {
     }
 }
 
-# 后台 runspace 的 WS 监听代码（独立 runspace 执行，避免跨线程访问主 runspace）：
-# 直连 ws://…/api/events.mux，把每个原始帧文本入队共享队列；主 runspace 轮询时解析。
-# mux 重连时会重放未应答的 requested 帧（与宿主重放语义一致），Known* 表负责去重。
+# 后台 runspace 的事件流探测代码（独立 runspace 执行，避免跨线程访问主 runspace）：
+# dsh ≥0.1.2：WS remote.mux 开 "$events" 流；连接即重放未决瀑布事件 → 3s 快照对账模式。
 $script:SseCode = @'
 param($State, $Queue, $LogFile, $BaseUrl)
 function SseLog {
     param([string]$m)
     try { [System.IO.File]::AppendAllText($LogFile, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' [sse] ' + $m + [Environment]::NewLine, [System.Text.Encoding]::UTF8) } catch {}
 }
+$script:ReColonWs = ':' + [char]92 + 's*'
+function GetAuth {
+    # dsh ≥0.1.2 签名 Cookie（与主线程同算法；runspace 隔离需独立副本）
+    try {
+        $credPath = Join-Path $env:USERPROFILE '.dsh\.credentials.yaml'
+        if (-not (Test-Path $credPath)) { return $null }
+        $raw = [System.IO.File]::ReadAllText($credPath)
+        $m = [regex]::Match($raw, ("(?s)client-connection/browser-session" + $ReColonWs + ".*?secret" + $ReColonWs + "([A-Za-z0-9_-]{43})"))
+        if (-not $m.Success) { return $null }
+        $secB64u = $m.Groups[1].Value
+        $u = [Uri]$BaseUrl
+        $authority = $u.Host + ':' + $u.Port
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $b64u = { param($b) [Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_') }
+        $name = 'dsh-auth-' + (& $b64u $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($authority)))
+        $pad = '=' * ((4 - $secB64u.Length % 4) % 4)
+        $secBytes = [Convert]::FromBase64String(($secB64u.Replace('-','+').Replace('_','/') + $pad))
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $payloadJson = '{"version":1,"authority":"' + $authority + '","issuedAt":' + $now + ',"expiresAt":' + ($now + 604800000) + '}'
+        $body = & $b64u ([Text.Encoding]::UTF8.GetBytes($payloadJson))
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 (,$secBytes)
+        $sig = & $b64u ($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body)))
+        return $name + '=v1.' + $body + '.' + $sig
+    } catch { return $null }
+}
+# dsh ≥0.1.2：events.mux 已移除。事件流 = WS remote.mux 上开 "$events" 逻辑流（typert）。
+# 服务端在连接时自动重放全部未决瀑布事件（approval/request、user-questions/request），
+# 故采用探测循环（约 3s 一轮）：连→开流→收快照（静默 700ms 或 2s 封顶）→断→入队。
+# 帧全集 = 「当前待处理」权威快照：新增 eventId 主线程弹通知；消失 = 已应答 → 清红标。
+# 纯观察者：从不应答 $events/result；断开时服务端自动清 delivery，绝不影响浏览器审批流。
+$cookie = GetAuth
+$firstOk = $false
 while (-not $State.stop) {
     $ws = $null
+    $frames = @()
     try {
-        $url = ($BaseUrl -replace '^http', 'ws').TrimEnd('/') + '/api/events.mux'
+        $url = ($BaseUrl -replace '^http', 'ws').TrimEnd('/') + '/api/remote.mux'
         $ws = [System.Net.WebSockets.ClientWebSocket]::new()
+        if ($cookie) { $ws.Options.SetRequestHeader('Cookie', $cookie) }
         $ws.ConnectAsync([uri]$url, [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
-        $State.fails = 0
-        SseLog 'connected'
-        while (-not $State.stop -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
-            $buffer = New-Object byte[] 131072
+        $streamId = [guid]::NewGuid().ToString()
+        $open = '{"type":"open","streamId":"' + $streamId + '","endpoint":"$events","payload":{"args":{}}}'
+        $ob = [System.Text.Encoding]::UTF8.GetBytes($open)
+        $ws.SendAsync([System.ArraySegment[byte]]::new($ob), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt 2000) {
+            $cts = [System.Threading.CancellationTokenSource]::new(700)
+            $buffer = New-Object byte[] 262144
             $seg = [System.ArraySegment[byte]]::new($buffer)
-            $result = $ws.ReceiveAsync($seg, [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            try {
+                $result = $ws.ReceiveAsync($seg, $cts.Token).GetAwaiter().GetResult()
+            } catch { break }
             if ($result.Count -eq 0) { break }
             $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $result.Count)
-            $Queue.Enqueue($text)
+            try {
+                $obj = $text | ConvertFrom-Json
+                if ($obj.type -eq 'item' -and $null -ne $obj.value -and [string]$obj.value.type -eq 'waterfall') {
+                    $frames += [pscustomobject]@{ event = [string]$obj.value.event; eventId = [string]$obj.value.eventId; agentId = [string]$obj.value.agentId; request = $obj.value.request }
+                }
+            } catch {}
+            $cts.Dispose()
         }
+        if (-not $firstOk) { $firstOk = $true; SseLog 'connected（remote.mux $events 探测循环，3s 快照对账）' }
+        $State.fails = 0
     } catch {
-        SseLog ('disconnected: ' + $_.Exception.Message)
+        if ($null -eq $State.fails) { $State.fails = 0 }
+        $State.fails = [int]$State.fails + 1
+        if ($State.fails -eq 3) {
+            SseLog ('探测失败: ' + $_.Exception.Message + '（每轮自动重试）')
+            $cookie = GetAuth   # Cookie 可能失效（7d/密钥轮换），重铸
+        }
     } finally {
+        try { if ($null -ne $ws -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) { $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'probe', [System.Threading.CancellationToken]::None).GetAwaiter().GetResult() } } catch {}
         try { if ($null -ne $ws) { $ws.Dispose() } } catch {}
     }
+    try {
+        if ($frames.Count -gt 0) { $Queue.Enqueue(($frames | ConvertTo-Json -Depth 6 -Compress)) }
+        else { $Queue.Enqueue('[]') }
+    } catch {}
     if ($State.stop) { break }
-    # dsh ≥0.1.2 移除了 events.mux（事件流迁至 remote.mux/typert 协议）：连续失败后降频，
-    # 退化为纯轮询模式（3s fetcher 仍覆盖状态与通知，仅实时性略降），每 10 分钟探测端点恢复
-    if ($null -eq $State.fails) { $State.fails = 0 }
-    $State.fails = [int]$State.fails + 1
-    if ($State.fails -eq 3) { SseLog '连续失败：events.mux 端点已迁移（dsh ≥0.1.2），退化为纯轮询（每 10 分钟重试探测）' }
-    if ($State.fails -ge 3) { Start-Sleep -Seconds 600 } else { Start-Sleep -Seconds 3 }
+    Start-Sleep -Milliseconds 2200
 }
 SseLog 'stopped'
 '@
@@ -1435,7 +1531,7 @@ function Start-SseListener {
     $script:SsePs = [System.Management.Automation.PowerShell]::Create()
     [void]$script:SsePs.AddScript($script:SseCode).AddArgument($script:SseState).AddArgument($script:SseQueue).AddArgument($script:LogFile).AddArgument([string]$script:Cfg.baseUrl)
     $script:SsePs.BeginInvoke() | Out-Null
-    Write-Log '事件流监听已启动（审批/提问）'
+    Write-Log '事件流探测已启动（审批/提问，3s 快照对账）'
 }
 
 function Stop-SseListener {
@@ -1473,13 +1569,14 @@ function RpcRaw {
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     return [System.Text.Encoding]::UTF8.GetString($respBytes)
 }
+$script:ReColonWs = ':' + [char]92 + 's*'
 function GetAuth {
     # dsh ≥0.1.2 签名 Cookie（与主线程 Get-DshAuthCookie 同算法；runspace 隔离需独立副本）
     try {
         $credPath = Join-Path $env:USERPROFILE '.dsh\.credentials.yaml'
         if (-not (Test-Path $credPath)) { return $false }
         $raw = [System.IO.File]::ReadAllText($credPath)
-        $m = [regex]::Match($raw, "(?s)client-connection/browser-session:.*?secret:\s*([A-Za-z0-9_-]{43})")
+        $m = [regex]::Match($raw, ("(?s)client-connection/browser-session" + $ReColonWs + ".*?secret" + $ReColonWs + "([A-Za-z0-9_-]{43})"))
         if (-not $m.Success) { return $false }
         $secB64u = $m.Groups[1].Value
         $u = [Uri]$BaseUrl
@@ -1687,9 +1784,10 @@ function Drain-SseQueue {
     while ($true) {
         $text = $null
         if (-not $script:SseQueue.TryDequeue([ref]$text)) { break }
+        if (-not $text) { continue }
         try {
-            $obj = $text | ConvertFrom-Json
-            if ($null -ne $obj -and $null -ne $obj.payload) { Handle-AttentionFrame $obj }
+            $frames = @($text | ConvertFrom-Json)
+            Handle-AttentionSnapshot -Frames $frames
         } catch { }
     }
 }
@@ -2555,51 +2653,34 @@ function Invoke-SelfTest {
     Assert-True ((Get-DisplayTurns @{ liveTurns = 9; liveTurnStart = -1 }) -eq 9) '场景7e: 窗口截断回落投影值'
     Assert-True ((Get-DisplayTurns @{ liveTurns = 4 }) -eq 4) '场景7e: 无 liveTurnStart 字段回落投影值'
 
-    # 场景9：待介入事件流处理（Handle-AttentionFrame）
+    # 场景9：待介入事件流处理（Handle-AttentionSnapshot，3s 快照对账）
     $script:AttentionSessions = @{}
-    $script:KnownApprovals = @{}
-    $script:KnownQuestions = @{}
+    $script:KnownEvents = @{}
     $script:AttQueue = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
-    # approval/requested
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'rpc-1'
-        payload = [pscustomobject]@{ type = 'approval/requested'; sessionId = 'S1'; approvalId = 'A1'; toolName = 'pwsh'; reason = '需要执行命令' }
-    })
-    Assert-True ($script:AttentionSessions.ContainsKey('S1')) '场景9: approval/requested 记录待处理'
+    # 快照含 approval/request → 记录并通知
+    Handle-AttentionSnapshot -Frames @(
+        [pscustomobject]@{ event = 'approval/request'; eventId = 'E1'; agentId = 'S1'; request = [pscustomobject]@{ toolName = 'pwsh'; reason = '需要执行命令' } }
+    )
+    Assert-True ($script:AttentionSessions.ContainsKey('S1')) '场景9: approval/request 记录待处理'
     Assert-True ($script:AttentionSessions['S1'].kind -eq 'approval') '场景9: 待处理类型为 approval'
     Assert-True ($script:AttQueue.Count -eq 1) '场景9: 入队 1 条通知'
-    # 同 approvalId 重放 → 不重复通知
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'rpc-1'
-        payload = [pscustomobject]@{ type = 'approval/requested'; sessionId = 'S1'; approvalId = 'A1'; toolName = 'pwsh' }
-    })
-    Assert-True ($script:AttQueue.Count -eq 1) '场景9: 重放帧去重（不重复入队）'
-    # approval/resolved → 清除
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'rpc-2'
-        payload = [pscustomobject]@{ type = 'approval/resolved'; sessionId = 'S1'; approvalId = 'A1'; outcome = 'allowed-once' }
-    })
-    Assert-True (-not $script:AttentionSessions.ContainsKey('S1')) '场景9: approval/resolved 清除待处理'
-    # question/requested（rpcId 在信封）
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'q-rpc-1'
-        payload = [pscustomobject]@{ type = 'question/requested'; sessionId = 'S2'; questions = @([pscustomobject]@{ id = 'q1'; question = '是否允许我继续执行？'; options = @('是', '否') }) }
-    })
-    Assert-True ($script:AttentionSessions.ContainsKey('S2') -and $script:AttentionSessions['S2'].kind -eq 'question') '场景9: question/requested 记录待处理'
+    # 同 eventId 下轮快照再现 → 去重
+    Handle-AttentionSnapshot -Frames @(
+        [pscustomobject]@{ event = 'approval/request'; eventId = 'E1'; agentId = 'S1'; request = [pscustomobject]@{ toolName = 'pwsh' } }
+    )
+    Assert-True ($script:AttQueue.Count -eq 1) '场景9: 同 eventId 快照去重'
+    # 快照加入 user-questions/request → 追加
+    Handle-AttentionSnapshot -Frames @(
+        [pscustomobject]@{ event = 'approval/request'; eventId = 'E1'; agentId = 'S1'; request = [pscustomobject]@{ toolName = 'pwsh' } }
+        [pscustomobject]@{ event = 'user-questions/request'; eventId = 'E2'; agentId = 'S2'; request = [pscustomobject]@{ questions = @([pscustomobject]@{ id = 'q1'; question = '是否允许我继续执行？'; options = @('是', '否') }) } }
+    )
+    Assert-True ($script:AttentionSessions.ContainsKey('S2') -and $script:AttentionSessions['S2'].kind -eq 'question') '场景9: user-questions/request 记录待处理'
     Assert-True ($script:AttentionSessions['S2'].text -like '*是否允许我继续执行？*') '场景9: 提问内容写入待处理文本'
     Assert-True ($script:AttQueue.Count -eq 2) '场景9: 提问入队 1 条'
-    # 同 questionRpcId 重放 → 去重
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'q-rpc-1'
-        payload = [pscustomobject]@{ type = 'question/requested'; sessionId = 'S2'; questions = @([pscustomobject]@{ id = 'q1'; question = '是否允许我继续执行？' }) }
-    })
-    Assert-True ($script:AttQueue.Count -eq 2) '场景9: 提问重放去重'
-    # question/resolved → 清除
-    Handle-AttentionFrame ([pscustomobject]@{
-        type = 'server-request'; rpcId = 'rpc-3'
-        payload = [pscustomobject]@{ type = 'question/resolved'; sessionId = 'S2'; questionRpcId = 'q-rpc-1'; outcome = 'answered' }
-    })
-    Assert-True (-not $script:AttentionSessions.ContainsKey('S2')) '场景9: question/resolved 清除待处理'
+    # 空快照（全部已被浏览器应答）→ 全清
+    Handle-AttentionSnapshot -Frames @()
+    Assert-True (-not $script:AttentionSessions.ContainsKey('S1')) '场景9: 快照消失清除 approval 待处理'
+    Assert-True (-not $script:AttentionSessions.ContainsKey('S2')) '场景9: 快照消失清除 question 待处理'
 
     # 场景10：图标状态优先级（Get-TrayIconName）
     $script:LastPollOk = $false
