@@ -3,6 +3,15 @@
 本插件版本号跟随监视器本体（[dsh-task-watcher](https://github.com/YeqingTang/dsh-task-watcher)）；
 仅浏览器半端或 host 半端的改动独立前进（patch）。
 
+## [0.5.6] - 2026-12-14
+
+### Fixed
+- **Web 启停开关迁移**：`settings.plugins.tab` 自 DSH `0.2.2-rc.3` 移除后开关消失，现注册到 `settings.section`（设置弹窗独立「任务监视器」页）与按包名 keyed 的 `plugins.bundle.config`（`@yeqingtang/dsh-task-watcher-plugin` 详情页，不影响其他插件页）。
+- **内含监视器本体 v0.5.6（assets 同步）**：修复 DSH `0.3.0` 列表摘要排除统计投影导致的计数归零（仅对运行中/刚结束会话经 `session/projections` 只读补齐，`outputTokens` 兜底），`session/page` 迁移至 `session/events`（保留旧端点回退）。
+
+### Changed
+- `package.json` 补充 `engines.dsh: ">=0.2.2-rc.3 <0.4.0"`，更新 GUIDANCE 与 README 设置入口及 0.3.0 兼容说明。
+
 ## [0.5.5] - 2026-09-05
 
 ### Fixed

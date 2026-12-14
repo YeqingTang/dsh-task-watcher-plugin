@@ -7,11 +7,15 @@ DSH 任务监视器插件（薄壳）——把 [DshTaskWatcher](https://github.c
 ## 形态
 
 - **Host + Web 双半端**：host 负责部署/拉起/管理路由；浏览器半端在
-  **设置 → 插件 → 任务监视器** 提供状态显示与启停开关（10s 轮询、中英双语）
+  **设置 → 任务监视器**（独立设置页）与 **插件 → 已安装插件 → dsh-task-watcher-plugin 详情页**
+  提供状态显示与启停开关（10s 轮询、中英双语）
 - **脱离宿主进程**：`CREATE_NO_WINDOW` 直起 powershell（无终端窗口）、无 job 绑定——DSH 重启不影响托盘常驻
 - **独立生命周期**：桌面快捷方式启动、托盘右键退出照常可用；插件停用/卸载不杀运行中的监视器
 - **停止意图记忆**：托盘退出或开关停止后写 `stopped.flag`，DSH 重启不会自动拉回（崩溃/强杀仍允许自动恢复）
 - **单实例互斥**：监视器内置 mutex，与手动安装并存也不会双托盘
+- **DSH 0.3.0 兼容**：适配 DSH `0.2.2-rc.3` ~ `0.3.x`——`0.3.0` 起 `session/list` 摘要不再下发统计投影，
+  监视器仅对运行中 / 刚结束会话只读调用 `session/projections` 补齐回合、步骤、输出 tokens 与上下文占用
+  （缺失时用 `tokenUsage.outputTokens` 兜底），历史明细优先走 `session/events`（旧宿主自动回退 `session/page`）
 - **零依赖零构建**：`lib/` 纯手写 ESM，assets 为运行时载荷
 
 ## 管理 API（仅 loopback POST）

@@ -1,7 +1,7 @@
 ﻿#requires -version 5.1
 <#
 ================================================================================
- DSH 任务监视器 (DshTaskWatcher)  v0.5.4
+ DSH 任务监视器 (DshTaskWatcher)  v0.5.6
 --------------------------------------------------------------------------------
  常驻 Windows 托盘，监视 DSH（http://127.0.0.1:3080）的对话任务状态：
 
@@ -135,7 +135,7 @@ namespace DshTaskWatcher {
 }
 
 # ── 常量与全局状态 ────────────────────────────────────────────────────────────
-$script:Version = '0.5.4'
+$script:Version = '0.5.6'
 
 # 单实例互斥：市场插件安装与手动安装并存时防止双托盘/双轮询
 # （-SelfTest / -Demo 是同进程内多场景演练，不参与互斥）
@@ -347,6 +347,71 @@ function Invoke-DshRpcRaw {
     if (-not $resp.IsSuccessStatusCode) { throw ('HTTP ' + [int]$resp.StatusCode) }
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     return [System.Text.Encoding]::UTF8.GetString($respBytes)
+}
+
+# DSH 0.3.0 起 session/list 摘要排除 sessionStats/contextPressure/todos（SessionProjectionSummaryExcluded）：
+# 把 session/projections 读到的完整投影合并回 $Item.projections.values（纯数据操作，主线程与后台 runspace 各置一份）。
+# 完整投影缺失或 decodeTokens 仍为 0 时，用摘要仍保留的 tokenUsage.outputTokens 兜底。
+function Merge-DshFullProjections {
+    param($Item, $Values)
+    if ($null -eq $Item) { return $Item }
+    if ($null -eq $Item.projections) {
+        $Item | Add-Member -NotePropertyName projections -NotePropertyValue ([pscustomobject]@{ values = [pscustomobject]@{} }) -Force
+    }
+    if ($null -eq $Item.projections.values) {
+        $Item.projections | Add-Member -NotePropertyName values -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $dst = $Item.projections.values
+    if ($null -ne $Values) {
+        foreach ($k in @('sessionStats', 'contextPressure', 'todos')) {
+            $v = $Values.$k
+            if ($null -ne $v) {
+                $dst | Add-Member -NotePropertyName $k -NotePropertyValue $v -Force
+            }
+        }
+    }
+    $outTok = [long]0
+    try {
+        if ($null -ne $dst.tokenUsage -and $null -ne $dst.tokenUsage.outputTokens) { $outTok = [long]$dst.tokenUsage.outputTokens }
+    } catch { }
+    if ($outTok -gt 0) {
+        if ($null -eq $dst.sessionStats) {
+            $dst | Add-Member -NotePropertyName sessionStats -NotePropertyValue ([pscustomobject]@{ turns = 0; steps = 0; decodeTokens = $outTok; decodeMs = 0; llmMs = 0; toolMs = 0 }) -Force
+        } else {
+            $decTok = [long]0
+            try { if ($null -ne $dst.sessionStats.decodeTokens) { $decTok = [long]$dst.sessionStats.decodeTokens } } catch { }
+            if ($decTok -le 0) {
+                $dst.sessionStats | Add-Member -NotePropertyName decodeTokens -NotePropertyValue $outTok -Force
+            }
+        }
+    }
+    return $Item
+}
+
+# DSH 0.3.0 起 session/page 弃用（@deprecated Use events，同参同返回）：优先 session/events，
+# 旧宿主无此端点（HTTP 404 或 gateway/invocation-unavailable 等错误信封）时回退 session/page。
+# 返回原始响应文本（与 Invoke-DshRpcRaw 一致），供 Get-LastUserEx / Get-LastTurnEndFromRaw 正则提取。
+$script:EventsEndpointSupported = $true
+function Invoke-DshSessionEvents {
+    param([hashtable]$Request)
+    if ($script:EventsEndpointSupported) {
+        try {
+            $raw = Invoke-DshRpcRaw 'session/events' @{ args = @{ request = $Request } }
+            if ($raw -notmatch '"ok"\s*:\s*false') { return $raw }
+            if ($raw -match '"code"\s*:\s*"(gateway/invocation-unavailable|gateway/definition-unavailable|gateway/ambiguous-endpoint|gateway/context-not-found)"') {
+                $script:EventsEndpointSupported = $false
+            } else {
+                throw 'session/events RPC error'
+            }
+        } catch {
+            if ($_.Exception.Message -match 'HTTP 404|gateway/(invocation-unavailable|definition-unavailable|ambiguous-endpoint|context-not-found)') {
+                $script:EventsEndpointSupported = $false
+            } else {
+                throw
+            }
+        }
+    }
+    return Invoke-DshRpcRaw 'session/page' @{ args = @{ request = $Request } }
 }
 
 # 从 session.history 原始响应文本中提取最后一条「真实用户」消息开头（正则定位，不做全量解析）。
@@ -630,7 +695,10 @@ function Process-Sessions {
                 }
                 if ($null -ne $v.plan) { $planActive = [bool]$v.plan.active }
                 if ($null -ne $v.goal -and $null -ne $v.goal.objective) { $goal = [string]$v.goal.objective }
-                if ($null -ne $v.todos -and $null -ne $v.todos.items) { $todoCount = @($v.todos.items).Count }
+                if ($null -ne $v.todos) {
+                    if ($null -ne $v.todos.items) { $todoCount = @($v.todos.items).Count }
+                    elseif ($v.todos -is [System.Collections.IEnumerable] -and -not ($v.todos -is [string])) { $todoCount = @($v.todos).Count }
+                }
             }
         } catch { }
         if ($null -ne $it.updatedAt) { $updatedAt = $it.updatedAt }   # epoch 毫秒
@@ -800,6 +868,17 @@ function Update-Status {
                 if (-not $script:WasConnected) {
                     $script:WasConnected = $true
                     Write-Log ('已连接 DSH: ' + $script:Cfg.baseUrl)
+                }
+                # 同步降级路径同样补齐 0.3.0 摘要排除的统计投影（仅运行中会话）
+                foreach ($it in $items) {
+                    if (-not $it.running) { continue }
+                    $sid = [string]$it.sessionId
+                    try {
+                        $pv = Invoke-DshRpc 'session/projections' @{ args = @{ request = @{ sessionId = $sid } } }
+                        if ($null -ne $pv -and $null -ne $pv.values) { [void](Merge-DshFullProjections $it $pv.values) }
+                    } catch {
+                        [void](Merge-DshFullProjections $it $null)
+                    }
                 }
                 Process-Sessions -Items $items
             } catch {
@@ -1569,6 +1648,65 @@ function RpcRaw {
     $respBytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
     return [System.Text.Encoding]::UTF8.GetString($respBytes)
 }
+# 以下为 Merge-DshFullProjections / Invoke-DshSessionEvents 的后台 runspace 副本（runspace 隔离，不能调主线程函数）
+function Merge-DshFullProjections {
+    param($Item, $Values)
+    if ($null -eq $Item) { return $Item }
+    if ($null -eq $Item.projections) {
+        $Item | Add-Member -NotePropertyName projections -NotePropertyValue ([pscustomobject]@{ values = [pscustomobject]@{} }) -Force
+    }
+    if ($null -eq $Item.projections.values) {
+        $Item.projections | Add-Member -NotePropertyName values -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $dst = $Item.projections.values
+    if ($null -ne $Values) {
+        foreach ($k in @('sessionStats', 'contextPressure', 'todos')) {
+            $v = $Values.$k
+            if ($null -ne $v) {
+                $dst | Add-Member -NotePropertyName $k -NotePropertyValue $v -Force
+            }
+        }
+    }
+    $outTok = [long]0
+    try {
+        if ($null -ne $dst.tokenUsage -and $null -ne $dst.tokenUsage.outputTokens) { $outTok = [long]$dst.tokenUsage.outputTokens }
+    } catch { }
+    if ($outTok -gt 0) {
+        if ($null -eq $dst.sessionStats) {
+            $dst | Add-Member -NotePropertyName sessionStats -NotePropertyValue ([pscustomobject]@{ turns = 0; steps = 0; decodeTokens = $outTok; decodeMs = 0; llmMs = 0; toolMs = 0 }) -Force
+        } else {
+            $decTok = [long]0
+            try { if ($null -ne $dst.sessionStats.decodeTokens) { $decTok = [long]$dst.sessionStats.decodeTokens } } catch { }
+            if ($decTok -le 0) {
+                $dst.sessionStats | Add-Member -NotePropertyName decodeTokens -NotePropertyValue $outTok -Force
+            }
+        }
+    }
+    return $Item
+}
+$script:EventsEndpointSupported = $true
+$script:ProjectionsEndpointSupported = $true
+function Invoke-DshSessionEvents {
+    param([hashtable]$Request)
+    if ($script:EventsEndpointSupported) {
+        try {
+            $raw = RpcRaw 'session/events' @{ args = @{ request = $Request } }
+            if ($raw -notmatch '"ok"\s*:\s*false') { return $raw }
+            if ($raw -match '"code"\s*:\s*"(gateway/invocation-unavailable|gateway/definition-unavailable|gateway/ambiguous-endpoint|gateway/context-not-found)"') {
+                $script:EventsEndpointSupported = $false
+            } else {
+                throw 'session/events RPC error'
+            }
+        } catch {
+            if ($_.Exception.Message -match 'HTTP 404|gateway/(invocation-unavailable|definition-unavailable|ambiguous-endpoint|context-not-found)') {
+                $script:EventsEndpointSupported = $false
+            } else {
+                throw
+            }
+        }
+    }
+    return RpcRaw 'session/page' @{ args = @{ request = $Request } }
+}
 $script:ReColonWs = ':' + [char]92 + 's*'
 function GetAuth {
     # dsh ≥0.1.2 签名 Cookie（与主线程 Get-DshAuthCookie 同算法；runspace 隔离需独立副本）
@@ -1668,6 +1806,24 @@ while (-not $State.stop) {
         $listRaw = $null
         $items = @($obj.result.value.items)
         $obj = $null
+        # 0.3.0 摘要补水：仅对「运行中」与「刚结束（running→false）」的会话调 session/projections，
+        # 空闲会话零额外请求；失败保留原 $it（旧宿主摘要自带统计，或用 outputTokens 兜底）
+        $needHydrate = @($items | Where-Object { $_.running -or ($lastRunning[[string]$_.sessionId] -eq $true -and -not $_.running) })
+        foreach ($it in $needHydrate) {
+            $vals = $null
+            if ($script:ProjectionsEndpointSupported) {
+                try {
+                    $pjRaw = RpcRaw 'session/projections' @{ args = @{ request = @{ sessionId = [string]$it.sessionId } } }
+                    if ($pjRaw -match '"ok"\s*:\s*false') {
+                        if ($pjRaw -match '"code"\s*:\s*"(gateway/invocation-unavailable|gateway/definition-unavailable)"') { $script:ProjectionsEndpointSupported = $false }
+                    } else {
+                        $pj = $pjRaw | ConvertFrom-Json
+                        if ($null -ne $pj.result.value -and $null -ne $pj.result.value.values) { $vals = $pj.result.value.values }
+                    }
+                } catch { }
+            }
+            [void](Merge-DshFullProjections $it $vals)
+        }
         $snap.items = $items
         $running = @($items | Where-Object { $_.running })
         # 明细抓取按需：仅监控窗可见（wantDetail）时才抓 mm=40 明细（重试/回合号/用户消息，
@@ -1686,7 +1842,7 @@ while (-not $State.stop) {
                 $throttleOk = ($null -eq $st) -or (((Get-Date) - $st.at).TotalSeconds -ge 10)
                 if (-not $turnChanged -and -not $throttleOk) { continue }
                 try {
-                    $raw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 } } }
+                    $raw = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 }
                     $ex = @{}
                     $ex.retry = ([regex]::Matches($raw, '"type":"llm/retry"')).Count
                     $tsPos = $raw.LastIndexOf('"type":"turn/start"')
@@ -1697,7 +1853,7 @@ while (-not $State.stop) {
                     if ($turnChanged) {
                         $ux = GetLUser $raw
                         if (-not $ux.real) {
-                            $deepRaw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 } } }
+                            $deepRaw = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 }
                             $ux2 = GetLUser $deepRaw
                             if ($ux2.real) { $ux = $ux2 }
                             elseif (-not $ux.text -and $ux2.text) { $ux = $ux2 }
@@ -1719,7 +1875,7 @@ while (-not $State.stop) {
             $wasRun = $lastRunning[$sid]
             if ($wasRun -eq $true -and -not $it.running) {
                 try {
-                    $fraw = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 } } }
+                    $fraw = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 40 }
                     $fx = $snap.extras[$sid]
                     if ($null -eq $fx) { $fx = @{}; $snap.extras[$sid] = $fx }
                     $te = GetLastEnd $fraw
@@ -1727,7 +1883,7 @@ while (-not $State.stop) {
                     else { $fx.finishKind = 'completed'; $fx.finishMsg = '' }
                     $ux = GetLUser $fraw
                     if (-not $ux.real) {
-                        $fdeep = RpcRaw 'session/page' @{ args = @{ request = @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 } } }
+                        $fdeep = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = $sid }; throughSeq = [int64]$it.projections.asOfSeq; maxMessages = 400 }
                         $ux2 = GetLUser $fdeep
                         if ($ux2.real) { $ux = $ux2 }
                         elseif (-not $ux.text -and $ux2.text) { $ux = $ux2 }
@@ -2696,6 +2852,81 @@ function Invoke-SelfTest {
     Assert-True ((Get-TrayIconName) -eq 'amber') '场景10: 仅运行中 → 橙'
     $script:BusySessions = @()
     Assert-True ((Get-TrayIconName) -eq 'green') '场景10: 空闲 → 绿'
+
+    # 场景8（FIX-PLAN-0.3.0）：0.3.0 摘要列表缺 sessionStats/contextPressure/todos → 合并完整投影后恢复
+    # Merge-DshFullProjections 就地合并并返回 $Item（抓取侧依赖引用就地生效），各子用例用工厂取独立夹具
+    $newSummaryItem = {
+        [pscustomobject]@{ sessionId = 's1'; running = $true; projections = [pscustomobject]@{ values = [pscustomobject]@{
+            tokenUsage = [pscustomobject]@{ outputTokens = 1200; uncachedInputTokens = 300; cacheReadTokens = 5000 }
+            title = 'demo'; plan = [pscustomobject]@{ active = $false }
+        } } }
+    }
+    $fullVals = [pscustomobject]@{
+        sessionStats = [pscustomobject]@{ turns = 3; steps = 12; decodeTokens = 600; decodeMs = 3000; llmMs = 8000; toolMs = 1500 }
+        contextPressure = [pscustomobject]@{ pressureTokens = 42000; contextWindow = 1048576 }
+        todos = @([pscustomobject]@{ content = 'a'; status = 'completed' }, [pscustomobject]@{ content = 'b'; status = 'pending' })
+    }
+    $merged = Merge-DshFullProjections (& $newSummaryItem) $fullVals
+    Assert-True ($merged.projections.values.sessionStats.turns -eq 3) '场景8: 补水后 turns=3'
+    Assert-True ($merged.projections.values.sessionStats.decodeTokens -eq 600) '场景8: 补水后 decodeTokens=600'
+    Assert-True ($merged.projections.values.contextPressure.pressureTokens -eq 42000) '场景8: 补水后 ctxTokens=42000'
+    Assert-True ($merged.projections.values.todos.Count -eq 2) '场景8: 补水后 todos=2'
+    Assert-True ($merged.projections.values.tokenUsage.outputTokens -eq 1200) '场景8: 原摘要 tokenUsage 保留'
+    # 兜底：完整投影也无 sessionStats 时，用 tokenUsage.outputTokens 回填 decodeTokens
+    $fallback = Merge-DshFullProjections (& $newSummaryItem) $null
+    Assert-True ($fallback.projections.values.sessionStats.decodeTokens -eq 1200) '场景8: outputTokens 兜底 decodeTokens'
+    # 完整投影有 sessionStats 但 decodeTokens=0 时同样用 outputTokens 兜底
+    $zeroVals = [pscustomobject]@{ sessionStats = [pscustomobject]@{ turns = 1; steps = 2; decodeTokens = 0; decodeMs = 0 } }
+    $zeroMerged = Merge-DshFullProjections (& $newSummaryItem) $zeroVals
+    Assert-True ($zeroMerged.projections.values.sessionStats.decodeTokens -eq 1200) '场景8: sessionStats.decodeTokens=0 时 outputTokens 兜底'
+    # 合并结果喂给 Process-Sessions：运行行与完成记录统计恢复（含数组形态 todos）
+    $script:KnownSessions = @{}
+    $script:BusySessions = @()
+    Process-Sessions -Items @($merged)
+    $s8Rec = $script:KnownSessions['s1']
+    Assert-True ($s8Rec.liveTurns -eq 3 -and $s8Rec.liveSteps -eq 12 -and $s8Rec.liveTokens -eq 600) '场景8: Process-Sessions 读取补水后 turns/steps/tokens'
+    Assert-True ($s8Rec.tokPerSec -eq 200.0) '场景8: Process-Sessions 补水后 tps=decodeTokens/decodeMs'
+    Assert-True ($s8Rec.ctxTokens -eq 42000 -and $s8Rec.ctxWindow -eq 1048576) '场景8: Process-Sessions 补水后上下文压力/窗口'
+    Assert-True ($s8Rec.todoCount -eq 2) '场景8: Process-Sessions 数组形态 todos 计数=2'
+    # 空闲轮询零放大：104 个空闲会话 + 1 运行 + 1 刚结束 → 仅 2 个需要补水
+    $many = @()
+    for ($i = 0; $i -lt 104; $i++) { $many += [pscustomobject]@{ sessionId = "idle-$i"; running = $false } }
+    $many += [pscustomobject]@{ sessionId = 'run-1'; running = $true }
+    $many += [pscustomobject]@{ sessionId = 'done-1'; running = $false }
+    $prevRun = @{ 'done-1' = $true; 'idle-0' = $false }
+    $need = @($many | Where-Object { $_.running -or ($prevRun[[string]$_.sessionId] -eq $true -and -not $_.running) })
+    Assert-True ($need.Count -eq 2) '场景8: 仅运行中与刚结束会话需要补水（空闲零放大）'
+    # session/events 优先，旧宿主缺失端点（gateway/invocation-unavailable / 404）回退 session/page
+    $script:S8Calls = @()
+    $script:EventsEndpointSupported = $true
+    function Invoke-DshRpcRaw {
+        param([string]$Method, [hashtable]$Payload = @{})
+        $script:S8Calls += $Method
+        if ($Method -eq 'session/events') { return '{"type":"server-response","result":{"ok":false,"error":{"code":"gateway/invocation-unavailable","message":"no active Remote method exports this endpoint","details":{}}}}' }
+        return '{"type":"server-response","result":{"ok":true,"value":{"via":"page"}}}'
+    }
+    $evFallback = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = 's1' }; maxMessages = 40 }
+    Assert-True ($evFallback -like '*"via":"page"*') '场景8: session/events 返回错误信封时回退 session/page'
+    Assert-True (($script:S8Calls -join ',') -eq 'session/events,session/page') '场景8: 回退先尝试 session/events 再调 session/page'
+    $script:S8Calls = @()
+    $script:EventsEndpointSupported = $true
+    function Invoke-DshRpcRaw {
+        param([string]$Method, [hashtable]$Payload = @{})
+        $script:S8Calls += $Method
+        if ($Method -eq 'session/events') { throw 'HTTP 404' }
+        return '{"type":"server-response","result":{"ok":true,"value":{"via":"page"}}}'
+    }
+    $ev404 = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = 's1' }; maxMessages = 40 }
+    Assert-True ($ev404 -like '*"via":"page"*' -and ($script:S8Calls -join ',') -eq 'session/events,session/page') '场景8: session/events HTTP 404 回退 session/page'
+    $script:S8Calls = @()
+    $script:EventsEndpointSupported = $true
+    function Invoke-DshRpcRaw {
+        param([string]$Method, [hashtable]$Payload = @{})
+        $script:S8Calls += $Method
+        return '{"result":{"ok":true,"value":{"via":"events"}}}'
+    }
+    $evDirect = Invoke-DshSessionEvents @{ address = @{ kind = 'session'; sessionId = 's1' }; maxMessages = 40 }
+    Assert-True ($evDirect -like '*"via":"events"*' -and ($script:S8Calls -join ',') -eq 'session/events') '场景8: session/events 可用时直接返回不回退'
 
     # 输出
     Write-Host '── DshTaskWatcher SelfTest ──'
